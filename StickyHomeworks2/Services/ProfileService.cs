@@ -2,6 +2,7 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Windows.Threading;
@@ -120,23 +121,125 @@ public class ProfileService : IHostedService, INotifyPropertyChanged
         return Task.CompletedTask;
     }
 
+    private static string ProfilePath => Path.GetFullPath("./Profile.json");
+
     public void LoadProfile()
     {
-        if (!File.Exists("./Profile.json"))
+        var path = ProfilePath;
+        if (!File.Exists(path))
         {
-            _logger.LogInformation("未找到 Profile.json，使用默认配置: {Path}", Path.GetFullPath("./Profile.json"));
+            _logger.LogInformation("未找到 Profile.json，使用默认配置: {Path}", path);
             return;
         }
-        var json = File.ReadAllText("./Profile.json");
-        var r = JsonSerializer.Deserialize<Profile>(json);
-        if (r != null)
+
+        if (TryLoadProfile(path, out var loaded, out var loadError))
         {
-            _logger.LogInformation("已加载 Profile.json: {Path} 共 {HomeworkCount} 条作业", Path.GetFullPath("./Profile.json"), r.Homeworks?.Count ?? 0);
-            Profile = r;
+            _logger.LogInformation("已加载 Profile.json: {Path} 共 {HomeworkCount} 条作业", path, loaded!.Homeworks.Count);
+            Profile = loaded;
+            return;
         }
-        else
+
+        _logger.LogWarning(loadError, "Profile.json 无法读取或已损坏，将尝试恢复: {Path}", path);
+
+        foreach (var candidate in GetRecoveryCandidates(path))
         {
-            _logger.LogWarning("Profile.json 反序列化失败，使用默认配置");
+            if (!TryLoadProfile(candidate, out var recovered, out var recoveryError))
+            {
+                _logger.LogDebug(recoveryError, "跳过无效的 Profile 恢复候选文件: {Path}", candidate);
+                continue;
+            }
+
+            PreserveCorruptProfile(path);
+            Profile = recovered!;
+            _logger.LogWarning("已从恢复文件加载 Profile: {RecoveryPath}", candidate);
+            // 立即把恢复结果写回主文件，下一次启动不再依赖恢复候选文件。
+            SaveProfile();
+            return;
+        }
+
+        PreserveCorruptProfile(path);
+        _logger.LogError("Profile.json 已损坏且没有可用备份，使用默认配置并重建文件: {Path}", path);
+        // 即使没有备份，也要重建一个合法配置，保证程序可以正常启动。
+        SaveProfile();
+    }
+
+    private static bool TryLoadProfile(string path, out Profile? profile, out Exception? error)
+    {
+        profile = null;
+        error = null;
+
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length == 0)
+                throw new JsonException("Profile.json 为空");
+
+            // 允许文件末尾残留的空字节，但首字节仍必须是 JSON 内容，避免把整文件损坏误当成空配置。
+            var json = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+                .GetString(bytes)
+                .TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+            if (json.Length == 0 || json[0] == '\0')
+                throw new JsonException("Profile.json 为空或只包含无效空字节");
+
+            json = json.TrimEnd('\0', ' ', '\t', '\r', '\n');
+            profile = JsonSerializer.Deserialize<Profile>(json)
+                      ?? throw new JsonException("Profile.json 反序列化结果为空");
+            NormalizeProfile(profile);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            return false;
+        }
+    }
+
+    private static void NormalizeProfile(Profile profile)
+    {
+        // 兼容旧版或手工修改后把集合写成 null 的 Profile.json。
+        profile.Homeworks ??= new();
+        profile.ExpiredHomeworks ??= new();
+    }
+
+    private static IEnumerable<string> GetRecoveryCandidates(string path)
+    {
+        yield return path + ".tmp";
+        yield return path + ".bak";
+
+        var backupDirectory = Path.Combine(Path.GetDirectoryName(path) ?? ".", "backups");
+        if (!Directory.Exists(backupDirectory))
+            yield break;
+
+        foreach (var backup in Directory.EnumerateFiles(backupDirectory, "profile_*.json")
+                     .OrderByDescending(File.GetLastWriteTimeUtc))
+        {
+            yield return backup;
+        }
+    }
+
+    private void PreserveCorruptProfile(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        var quarantinePath = $"{path}.corrupt-{DateTime.Now:yyyyMMdd-HHmmssfff}-{Guid.NewGuid():N}";
+        try
+        {
+            File.Move(path, quarantinePath);
+            _logger.LogWarning("已保留损坏的 Profile.json: {QuarantinePath}", quarantinePath);
+        }
+        catch (Exception moveError)
+        {
+            // 文件被其他进程短暂占用时，尽量先复制一份；即使删除失败也不能阻止程序启动。
+            try
+            {
+                File.Copy(path, quarantinePath, overwrite: false);
+                _logger.LogWarning(moveError, "无法移动损坏的 Profile.json，已复制到: {QuarantinePath}", quarantinePath);
+            }
+            catch (Exception copyError)
+            {
+                _logger.LogWarning(copyError, "无法保留损坏的 Profile.json: {Path}", path);
+            }
         }
     }
 
@@ -206,13 +309,10 @@ public class ProfileService : IHostedService, INotifyPropertyChanged
         var succeeded = false;
         try
         {
-            var path = Path.GetFullPath("./Profile.json");
+            var path = ProfilePath;
             var json = JsonSerializer.Serialize(Profile);
 
-            // 先写临时文件再原子替换：避免写入过程中断电/被杀进程导致 Profile.json 变成半截文件。
-            var tempPath = path + ".tmp";
-            File.WriteAllText(tempPath, json);
-            File.Move(tempPath, path, true);
+            WriteProfileAtomically(path, json);
 
             _logger.LogInformation("写入 Profile.json: {Path} 作业数: {Count}", path, Profile.Homeworks.Count);
             ProfileSaved?.Invoke(this, EventArgs.Empty);
@@ -232,6 +332,49 @@ public class ProfileService : IHostedService, INotifyPropertyChanged
             ScheduleRetry();
         else if (_isDirty)
             ScheduleSave();
+    }
+
+    private static void WriteProfileAtomically(string path, string json)
+    {
+        var tempPath = path + ".tmp";
+        var encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        // 主文件始终保持不动，先把完整 JSON 写入临时文件并刷到磁盘。
+        using (var stream = new FileStream(
+                   tempPath,
+                   FileMode.Create,
+                   FileAccess.Write,
+                   FileShare.None,
+                   bufferSize: 4096,
+                   options: FileOptions.WriteThrough))
+        using (var writer = new StreamWriter(stream, encoding, bufferSize: 4096, leaveOpen: true))
+        {
+            writer.Write(json);
+            writer.Flush();
+            stream.Flush(flushToDisk: true);
+        }
+
+        if (File.Exists(path))
+        {
+            try
+            {
+                // 同一卷内替换目标文件，避免目标先被截断成空文件。
+                File.Replace(tempPath, path, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // 仅为非 Windows 平台保留退化路径；本项目正式运行环境是 Windows。
+                File.Move(tempPath, path, overwrite: true);
+            }
+            catch (FileNotFoundException) when (!File.Exists(path))
+            {
+                File.Move(tempPath, path);
+            }
+        }
+        else
+        {
+            File.Move(tempPath, path);
+        }
     }
 
     /// <summary>
